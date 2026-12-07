@@ -1,0 +1,285 @@
+-- =========================================================================
+-- AS. | Auto Upgrade Bar & Auto Feed Pet (Bar = 20 Trigger)
+-- =========================================================================
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+local PetFarmSettings = {
+    AutoUpgradeBar = false,
+    AutoFeedPet = false,
+    SavedFeedPosition = nil, -- CFrame หรือ Vector3 ที่บันทึกจุดโยนอาหารไว้
+    TargetBarValue = 20,
+    FlySpeed = 300
+}
+
+-- -------------------------------------------------------------------------
+-- 1. ระบบตรวจสอบเงินและ Upgrade Bar อัตโนมัติ (เงินครบค่อยอัพ / เงินไม่ครบข้าม)
+-- -------------------------------------------------------------------------
+local function GetCurrentMoney()
+    local money = 0
+    pcall(function()
+        -- เช็กจาก Data / leaderstats / Attributes ของผู้เล่น
+        local data = LocalPlayer:FindFirstChild("Data")
+        if data then
+            for _, name in ipairs({"Money", "Cash", "Coins", "Beli", "Yen", "Gold"}) do
+                local v = data:FindFirstChild(name)
+                if v and (v:IsA("IntValue") or v:IsA("NumberValue")) then
+                    money = tonumber(v.Value) or money
+                    break
+                end
+            end
+        end
+
+        if money == 0 and LocalPlayer:FindFirstChild("leaderstats") then
+            for _, v in ipairs(LocalPlayer.leaderstats:GetChildren()) do
+                if v:IsA("IntValue") or v:IsA("NumberValue") then
+                    money = tonumber(v.Value) or money
+                    break
+                end
+            end
+        end
+
+        if money == 0 then
+            for _, attrName in ipairs({"Money", "Cash", "Coins", "Gold"}) do
+                local attrVal = LocalPlayer:GetAttribute(attrName)
+                if tonumber(attrVal) then
+                    money = tonumber(attrVal)
+                    break
+                end
+            end
+        end
+    end)
+    return money
+end
+
+local function ParseCostFromText(txt)
+    if not txt or type(txt) ~= "string" then return nil end
+    -- ดึงตัวเลขราคา เช่น "$1,500", "1,500 Coins", "Price: 500"
+    local cleaned = string.gsub(txt, "[,%s]", "")
+    local num = string.match(cleaned, "(%d+)")
+    return num and tonumber(num) or nil
+end
+
+local function TryUpgradeSingleBar(barObj)
+    local currentMoney = GetCurrentMoney()
+    local cost = nil
+
+    -- ค้นหาป้ายราคาที่อยู่ภายใน Upgrade Bar นั้นๆ
+    for _, desc in ipairs(barObj:GetDescendants()) do
+        if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+            local parsed = ParseCostFromText(desc.Text)
+            if parsed and parsed > 0 then
+                -- เลือกค่าที่ดูเป็นราคา (เช่น มีสัญลักษณ์เงินหรือคำเกี่ยวกับราคา/อัพเกรด)
+                local low = string.lower(desc.Name .. " " .. desc.Text)
+                if string.find(txt or "", "%$") or string.find(low, "cost") or string.find(low, "price") or string.find(low, "coin") or string.find(low, "money") or string.find(low, "cash") or string.find(low, "upgrade") then
+                    cost = parsed
+                    break
+                end
+            end
+        end
+    end
+
+    -- ถ้าหาข้อความราคาไม่เจอ ให้ลองเช็ก Attribute หรือ NumberValue ใน barObj
+    if not cost then
+        for _, attrName in ipairs({"Cost", "Price", "UpgradeCost"}) do
+            local v = barObj:GetAttribute(attrName)
+            if tonumber(v) and tonumber(v) > 0 then
+                cost = tonumber(v)
+                break
+            end
+        end
+    end
+
+    -- กติกาหลัก: ถ้าไม่ทราบราคาหรือเงินไม่ครบ -> ไม่ต้องอัพเกรด
+    if not cost or currentMoney < cost then
+        return false
+    end
+
+    -- เงินครบแล้ว -> กดปุ่มอัพเกรดภายในบาร์นั้น
+    for _, desc in ipairs(barObj:GetDescendants()) do
+        if desc:IsA("TextButton") or desc:IsA("ImageButton") then
+            if desc.Visible and desc.Active then
+                pcall(function()
+                    if typeof(getconnections) == "function" then
+                        for _, conn in ipairs(getconnections(desc.MouseButton1Click)) do
+                            conn:Fire()
+                        end
+                        for _, conn in ipairs(getconnections(desc.Activated)) do
+                            conn:Fire()
+                        end
+                    end
+                    desc:Activate()
+                end)
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+task.spawn(function()
+    while task.wait(0.35) do
+        if PetFarmSettings.AutoUpgradeBar then
+            pcall(function()
+                local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+                if not pGui then return end
+
+                for _, guiObj in ipairs(pGui:GetDescendants()) do
+                    if guiObj:IsA("Frame") or guiObj:IsA("ImageLabel") then
+                        local n = string.lower(guiObj.Name)
+                        if string.find(n, "upgrade") and string.find(n, "bar") then
+                            TryUpgradeSingleBar(guiObj)
+                            task.wait(0.15)
+                        end
+                    end
+                end
+            end)
+        end
+    end
+end)
+
+-- -------------------------------------------------------------------------
+-- 2. ระบบโยนอาหารให้สัตว์: บินไปจุดที่บันทึกไว้ แล้วรอหลอดวิ่งถึง 20 ค่อยกด
+-- -------------------------------------------------------------------------
+local function GetHRP()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function FlyToFeedPoint(targetPos)
+    local hrp = GetHRP()
+    if not hrp or not targetPos then return end
+
+    while PetFarmSettings.AutoFeedPet and hrp.Parent do
+        local currentPos = hrp.Position
+        local diff = targetPos - currentPos
+        local dist = diff.Magnitude
+
+        if dist <= 5 then
+            hrp.CFrame = CFrame.new(targetPos)
+            break
+        end
+
+        local dt = RunService.RenderStepped:Wait()
+        local step = math.min(dist, PetFarmSettings.FlySpeed * dt)
+        hrp.CFrame = CFrame.new(currentPos + diff.Unit * step)
+    end
+end
+
+-- อ่านค่าหลอดปัจจุบัน (รองรับทั้งตัวเลข 0-100, ข้อความ "20/100" หรือสเกล Size.X ของหลอด)
+local function GetCurrentBarMeter()
+    local meterValue = 0
+
+    pcall(function()
+        -- 1. เช็กจาก NumberValue / IntValue / Attribute ที่เกี่ยวกับ Bar / Meter / Gauge
+        for _, obj in ipairs(LocalPlayer:GetDescendants()) do
+            if (obj:IsA("NumberValue") or obj:IsA("IntValue")) then
+                local n = string.lower(obj.Name)
+                if string.find(n, "bar") or string.find(n, "meter") or string.find(n, "gauge") or string.find(n, "charge") then
+                    meterValue = math.max(meterValue, tonumber(obj.Value) or 0)
+                end
+            end
+        end
+
+        -- 2. เช็กจาก TextLabel ที่แสดงค่าหลอดใน PlayerGui
+        local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+        if pGui then
+            for _, lbl in ipairs(pGui:GetDescendants()) do
+                if lbl:IsA("TextLabel") and lbl.Visible then
+                    local n = string.lower(lbl.Name)
+                    if string.find(n, "bar") or string.find(n, "meter") or string.find(n, "gauge") or string.find(n, "charge") or string.find(n, "feed") then
+                        local num = tonumber(string.match(lbl.Text, "(%d+)"))
+                        if num then
+                            meterValue = math.max(meterValue, num)
+                        end
+                    end
+                end
+            end
+
+            -- 3. เช็กจาก Fill Bar ที่วิ่งตาม Scale.X (แปลงสัดส่วน 0.0 - 1.0 เป็น 0 - 100)
+            for _, frame in ipairs(pGui:GetDescendants()) do
+                if (frame:IsA("Frame") or frame:IsA("ImageLabel")) and frame.Visible then
+                    local n = string.lower(frame.Name)
+                    if (string.find(n, "bar") or string.find(n, "fill") or string.find(n, "progress")) and not string.find(n, "background") and not string.find(n, "bg") then
+                        local pct = math.floor((frame.Size.X.Scale * 100) + 0.5)
+                        if pct > 0 and pct <= 100 then
+                            meterValue = math.max(meterValue, pct)
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    return meterValue
+end
+
+local function TriggerThrowFoodAction()
+    -- กระตุ้น Tool อาหารในมือ (ถ้าถืออยู่)
+    pcall(function()
+        local char = LocalPlayer.Character
+        local tool = char and char:FindFirstChildOfClass("Tool")
+        if tool then
+            tool:Activate()
+        end
+    end)
+
+    -- ยิง Remote ที่เกี่ยวกับการโยน/ให้อาหารสัตว์ (ถ้ามี)
+    pcall(function()
+        for _, rem in ipairs(ReplicatedStorage:GetDescendants()) do
+            if rem:IsA("RemoteEvent") then
+                local n = string.lower(rem.Name)
+                if string.find(n, "feed") or string.find(n, "throw") or string.find(n, "food") or string.find(n, "pet") then
+                    rem:FireServer()
+                end
+            end
+        end
+    end)
+
+    -- จำลองการกดคลิก/แตะหน้าจอเพื่อโยนอาหาร
+    pcall(function()
+        VirtualInputManager:SendMouseButtonEvent(640, 360, 0, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(640, 360, 0, false, game, 1)
+    end)
+end
+
+-- ฟังก์ชันสำหรับปุ่ม "บันทึกจุดโยนอาหาร"
+local function SaveCurrentFeedPoint()
+    local hrp = GetHRP()
+    if hrp then
+        PetFarmSettings.SavedFeedPosition = hrp.Position
+        return true
+    end
+    return false
+end
+
+task.spawn(function()
+    while task.wait(0.05) do
+        if PetFarmSettings.AutoFeedPet then
+            pcall(function()
+                -- 1. บินไปยังจุดที่บันทึกไว้ก่อนเสมอ
+                if PetFarmSettings.SavedFeedPosition then
+                    FlyToFeedPoint(PetFarmSettings.SavedFeedPosition)
+                end
+
+                -- 2. เช็กค่าหลอด: ต้องวิ่งถึง 20 ก่อนถึงจะโยนอาหาร
+                local barNow = GetCurrentBarMeter()
+                if barNow >= PetFarmSettings.TargetBarValue then
+                    TriggerThrowFoodAction()
+                    task.wait(0.35)
+                end
+            end)
+        end
+    end
+end)
